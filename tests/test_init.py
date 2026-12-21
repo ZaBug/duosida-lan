@@ -30,6 +30,12 @@ def auto_enable_custom_integrations(enable_custom_integrations):
     yield
 
 
+@pytest.fixture(autouse=True)
+def mock_bluetooth_adapters():
+    """Disable upstream bluetooth mock broken by habluetooth removing recover_adapter."""
+    yield
+
+
 FLOW = "custom_components.duosida_lan.config_flow"
 MAC = "8c:ce:4e:e6:b8:ce"
 

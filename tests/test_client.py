@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import struct
 
 import pytest
@@ -23,6 +24,10 @@ class FakeWallbox:
         self.max_current = 6.0
         self.direct_work_mode = True
         self.transaction_id: int | None = None
+        self.session_energy: float | None = 0.05
+        self.energy_register: float | None = None
+        self.wifi_password: bytes | None = None
+        self.mismatched_stop_mid = False
         self.received: list[p.Frame] = []
         self.start_confs: list[int] = []
         self.connections = 0
@@ -61,7 +66,12 @@ class FakeWallbox:
     def _meter(self, with_transaction: bool = False) -> None:
         amps = "6.00" if self.status == 2 else "0.00"
         value = p.field_varint(1, 0)
-        for text, measurand, unit in ((amps, 14, 10), ("0.05", 5, 1), ("230.0", 17, 11), ("1380.0", 9, 4)):
+        samples: list[tuple[str, int, int]] = [(amps, 14, 10), ("230.0", 17, 11), ("1380.0", 9, 4)]
+        if self.session_energy is not None:
+            samples.append((f"{self.session_energy:.2f}", 5, 1))
+        if self.energy_register is not None:
+            samples.append((f"{self.energy_register:.2f}", 1, 1))
+        for text, measurand, unit in samples:
             sample = p.field_bytes(1, text.encode()) + p.field_varint(4, measurand) + p.field_varint(7, unit)
             value += p.field_bytes(2, sample)
         payload = p.field_varint(1, 1)
@@ -103,6 +113,8 @@ class FakeWallbox:
                 self._meter()
         elif kind == p.DATA_TRANSFER_REQ:
             pulled = bytes([3 << 3 | 5]) + struct.pack("<f", self.max_current) + p.field_varint(10, int(self.direct_work_mode))
+            if self.wifi_password is not None:
+                pulled += p.field_bytes(9, self.wifi_password)
             self._send(p.DATA_TRANSFER_CONF, p.field_bytes(15, pulled), mid)
         elif kind == p.CHANGE_CONFIGURATION_REQ:
             fields = p.decode(frame.payload)
@@ -116,6 +128,10 @@ class FakeWallbox:
                 return
             self._send(p.CHANGE_CONFIGURATION_CONF, b"", mid)
         elif kind == p.REMOTE_START_REQ:
+            # Strict protobuf check: field 2 must be an IdToken submessage {1: idTag}.
+            tag_msg = p.first(p.decode(frame.payload), 2, 2)
+            assert isinstance(tag_msg, bytes)
+            assert p.as_text(p.first(p.decode(tag_msg), 1, 2)) == p.REMOTE_ID_TAG
             self._send(p.REMOTE_START_CONF, b"", mid)
             self.status = 2
             self._status()
@@ -127,10 +143,11 @@ class FakeWallbox:
             self._meter(with_transaction=True)
         elif kind == p.REMOTE_STOP_REQ:
             requested_tx = p.first(p.decode(frame.payload), 1, 0)
+            reply_mid = None if self.mismatched_stop_mid else mid
             if requested_tx != self.transaction_id:
-                self._send(p.REMOTE_STOP_CONF, p.field_varint(1, 1), mid)
+                self._send(p.REMOTE_STOP_CONF, p.field_varint(1, 1), reply_mid)
                 return
-            self._send(p.REMOTE_STOP_CONF, b"", mid)
+            self._send(p.REMOTE_STOP_CONF, b"", reply_mid)
             self.status = 5
             self._status()
             self._send(p.STOP_TRANSACTION_REQ, p.field_varint(2, 101) + p.field_varint(4, requested_tx) + p.field_varint(5, 4))
@@ -275,3 +292,93 @@ async def test_stop_closes_with_fin_despite_unread_data(wallbox: FakeWallbox) ->
     await client.stop()
     await _wait_for(lambda: wallbox.closed_by_peer is not None)
     assert wallbox.closed_by_peer == "eof"
+
+
+async def test_frame_debug_logging_redacts_wifi_password(
+    wallbox: FakeWallbox, caplog: pytest.LogCaptureFixture
+) -> None:
+    wallbox.wifi_password = b"super-secret-wifi"
+    with caplog.at_level(logging.DEBUG, logger=c._LOGGER.name):
+        client = await _connected_client(wallbox)
+        try:
+            await _wait_for(lambda: client.state.max_current_setting == 6.0)
+            await client.start_charging()
+            await _wait_for(lambda: client.state.status == "charging")
+        finally:
+            await client.stop()
+    text = caplog.text
+    assert "TX RemoteStartReq(34)" in text
+    assert "RX RemoteStartConf(33)" in text
+    assert "RX DataTransferConf(15)" in text
+    assert "[secrets redacted]" in text
+    assert "super-secret-wifi" not in text
+    assert b"super-secret-wifi".hex() not in text
+
+
+async def test_unmatched_conf_logged_at_debug(
+    wallbox: FakeWallbox, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(c, "COMMAND_TIMEOUT_S", 0.3)
+    wallbox.mismatched_stop_mid = True
+    with caplog.at_level(logging.DEBUG, logger=c._LOGGER.name):
+        client = await _connected_client(wallbox)
+        try:
+            await client.start_charging()
+            await _wait_for(lambda: client.state.transaction_id is not None)
+            with pytest.raises(c.DuosidaCommandError, match="did not answer in time"):
+                await client.stop_charging()
+        finally:
+            await client.stop()
+    assert "unmatched RemoteStopConf" in caplog.text
+
+
+async def test_session_energy_derived_from_energy_register(wallbox: FakeWallbox) -> None:
+    wallbox.session_energy = 0.0
+    wallbox.energy_register = 71.00
+    client = await _connected_client(wallbox)
+    try:
+        await _wait_for(lambda: client.state.energy_register == pytest.approx(71.00))
+        assert client.state.session_energy == pytest.approx(0.0)
+
+        await client.start_charging()
+        await _wait_for(lambda: client.state.status == "charging")
+
+        wallbox.energy_register = 71.40
+        await _wait_for(lambda: client.state.session_energy == pytest.approx(0.40))
+
+        wallbox.energy_register = 72.25
+        await _wait_for(lambda: client.state.session_energy == pytest.approx(1.25))
+
+        await client.stop_charging()
+        await _wait_for(lambda: client.state.status == "finishing")
+        # Subsequent 0.0 interval polls during finishing must not clobber the derived total.
+        await asyncio.sleep(0.3)
+        assert client.state.session_energy == pytest.approx(1.25)
+
+        # Unplugging (available) resets derived session_energy back to 0.0.
+        wallbox.status = 0
+        await _wait_for(lambda: client.state.status == "available")
+        assert client.state.session_energy == pytest.approx(0.0)
+
+        # A second session starts fresh from 72.25.
+        await client.start_charging()
+        await _wait_for(lambda: client.state.status == "charging")
+        wallbox.energy_register = 72.75
+        await _wait_for(lambda: client.state.session_energy == pytest.approx(0.50))
+    finally:
+        await client.stop()
+
+
+async def test_session_energy_prefers_native_when_nonzero(wallbox: FakeWallbox) -> None:
+    wallbox.session_energy = 0.0
+    wallbox.energy_register = 10.00
+    client = await _connected_client(wallbox)
+    try:
+        await _wait_for(lambda: client.state.energy_register == pytest.approx(10.00))
+        await client.start_charging()
+        await _wait_for(lambda: client.state.status == "charging")
+        wallbox.energy_register = 11.50
+        wallbox.session_energy = 1.48
+        await _wait_for(lambda: client.state.session_energy == pytest.approx(1.48))
+    finally:
+        await client.stop()

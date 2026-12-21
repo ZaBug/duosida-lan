@@ -160,3 +160,65 @@ def test_set_direct_work_mode_bytes() -> None:
         fields = p.decode(p.parse_frame(p.build_set_direct_work_mode(DEVICE_ID, 1, enabled)).payload)
         assert p.first(fields, 1) == b"VendorDirectWorkMode"
         assert p.first(fields, 2) == value
+
+
+def test_remote_start_uses_nested_id_token() -> None:
+    frame = p.parse_frame(p.build_remote_start(DEVICE_ID, 7))
+    assert frame.kind == p.REMOTE_START_REQ
+    assert frame.message_id == 7
+    fields = p.decode(frame.payload)
+    assert p.first(fields, 1, 0) == 1
+    id_token = p.first(fields, 2, 2)
+    assert isinstance(id_token, bytes)
+    assert p.decode(id_token) == [(1, 2, p.REMOTE_ID_TAG.encode())]
+
+
+def test_sanitize_frame_redacts_wifi_passwords() -> None:
+    pulled = (
+        bytes([3 << 3 | 5]) + struct.pack("<f", 16.0)
+        + p.field_bytes(7, b"ap-secret-pass")
+        + p.field_bytes(8, b"MySSID")
+        + p.field_bytes(9, b"sta-secret-pass")
+        + p.field_varint(10, 1)
+    )
+    raw = (
+        p.field_bytes(p.DATA_TRANSFER_CONF, p.field_varint(1, 0) + p.field_bytes(15, pulled))
+        + p.field_bytes(p.FIELD_CLIENT_ID, DEVICE_ID.encode())
+        + p.field_varint(p.FIELD_MESSAGE_ID, 42)
+    )
+    safe, redacted = p.sanitize_frame(raw)
+    assert redacted is True
+    for secret in (b"ap-secret-pass", b"sta-secret-pass"):
+        assert secret not in safe
+        assert secret.hex() not in p.format_frame_debug(raw)
+    # Non-secret fields remain intact and decodable.
+    config = p.parse_data_transfer_conf(p.parse_frame(safe).payload)
+    assert config is not None
+    assert config.max_current == 16.0
+    assert config.direct_work_mode is True
+    assert config.raw[8] == b"MySSID"
+    line = p.format_frame_debug(raw)
+    assert "DataTransferConf(15)" in line
+    assert "mid=42" in line
+    assert "[secrets redacted]" in line
+
+
+def test_format_frame_debug_corrupt_data_transfer_conf_is_redacted() -> None:
+    # Truncated field 15 inside DataTransferConf carrying a password fragment.
+    corrupt_inner = p.field_bytes(15, b"\x4a\x20secret_wifi_pw")
+    raw = (
+        p.field_bytes(p.DATA_TRANSFER_CONF, corrupt_inner)
+        + p.field_bytes(p.FIELD_CLIENT_ID, DEVICE_ID.encode())
+        + p.field_varint(p.FIELD_MESSAGE_ID, 9)
+    )
+    line = p.format_frame_debug(raw)
+    assert "<unparseable, redacted>" in line
+    assert b"secret_wifi_pw".hex() not in line
+
+
+def test_format_frame_debug_normal_and_truncated() -> None:
+    line = p.format_frame_debug(p.HELLO)
+    assert line.startswith("TriggerMessageReq(52) mid=0 ")
+    assert p.HELLO.hex() in line
+    short = p.format_frame_debug(p.HELLO, max_bytes=4)
+    assert f"...({len(p.HELLO)}B)" in short

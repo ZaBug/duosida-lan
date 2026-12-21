@@ -152,6 +152,8 @@ class DuosidaClient:
         self._message_id = int(time.time()) & 0x0FFFFFFF
         self._last_frame_at = 0.0
         self._reconnect_attempt = 0
+        self._session_start_energy: float | None = None
+        self._derived_session_energy = False
 
     # --- public API -----------------------------------------------------------
 
@@ -249,6 +251,7 @@ class DuosidaClient:
         )
         self._reader, self._writer = reader, writer
         self._last_frame_at = time.monotonic()
+        self._log_frame("TX", p.HELLO)
         writer.write(p.HELLO)
         await writer.drain()
         splitter = p.FrameSplitter()
@@ -261,6 +264,7 @@ class DuosidaClient:
                     raise DuosidaConnectionError("wallbox closed the connection")
                 self._last_frame_at = time.monotonic()
                 for raw in splitter.feed(chunk):
+                    self._log_frame("RX", raw)
                     await self._handle(p.parse_frame(raw))
                 if self._ready.is_set() and poller is None:
                     poller = asyncio.get_running_loop().create_task(self._poll_loop())
@@ -311,11 +315,13 @@ class DuosidaClient:
     # --- incoming messages ----------------------------------------------------
 
     async def _handle(self, frame: p.Frame) -> None:
+        matched_pending = False
         if frame.message_id is not None and frame.kind is not None:
             future = self._pending.pop(frame.message_id, None)
             if future is not None and not future.done() and frame.kind % 2 == 1:
                 # *.conf messages have odd field numbers and echo our message id.
                 future.set_result(frame)
+                matched_pending = True
 
         kind = frame.kind
         if kind == p.BOOT_NOTIFICATION_REQ:
@@ -335,6 +341,21 @@ class DuosidaClient:
                 "error_code": notification.error_code,
                 "status_info": notification.info,
             }
+            was_active = self._state.session_active
+            now_active = notification.status in ("charging", "suspended_ev", "suspended_evse")
+            if now_active and not was_active:
+                if self._session_start_energy is None:
+                    self._session_start_energy = self._state.energy_register
+                if self._derived_session_energy:
+                    changes["session_energy"] = 0.0
+                    self._derived_session_energy = False
+            elif notification.status == "finishing":
+                self._session_start_energy = None
+            elif notification.status in ("available", "preparing"):
+                self._session_start_energy = None
+                if self._derived_session_energy:
+                    changes["session_energy"] = 0.0
+                    self._derived_session_energy = False
             if notification.status in ("available", "finishing", "faulted", "unavailable"):
                 changes.update(current=0.0, power=0.0)
             if notification.status in ("available", "finishing"):
@@ -347,11 +368,47 @@ class DuosidaClient:
             meter = p.parse_meter_values(frame.payload)
             changes = {
                 name: getattr(meter, name)
-                for name in ("current", "voltage", "power", "temperature", "session_energy", "energy_register")
+                for name in ("current", "voltage", "power", "temperature", "energy_register")
                 if getattr(meter, name) is not None
             }
             if meter.transaction_id:
+                if meter.transaction_id != self._state.transaction_id and self._session_start_energy is None:
+                    self._session_start_energy = (
+                        self._state.energy_register
+                        if self._state.energy_register is not None
+                        else meter.energy_register
+                    )
+                    self._derived_session_energy = False
                 changes["transaction_id"] = meter.transaction_id
+
+            session_running = self._state.session_active or bool(
+                changes.get("transaction_id", self._state.transaction_id)
+            )
+            energy_register = (
+                meter.energy_register if meter.energy_register is not None else self._state.energy_register
+            )
+            if session_running and energy_register is not None:
+                if self._session_start_energy is None or energy_register < self._session_start_energy:
+                    self._session_start_energy = energy_register
+
+            if meter.session_energy is not None and meter.session_energy > 0:
+                changes["session_energy"] = meter.session_energy
+                self._derived_session_energy = False
+            elif (
+                session_running
+                and self._session_start_energy is not None
+                and energy_register is not None
+            ):
+                derived = round(energy_register - self._session_start_energy, 3)
+                if derived > 0:
+                    changes["session_energy"] = derived
+                    self._derived_session_energy = True
+                elif meter.session_energy is not None and not self._derived_session_energy:
+                    changes["session_energy"] = meter.session_energy
+            elif meter.session_energy is not None and not (
+                self._derived_session_energy and self._state.status == "finishing" and meter.session_energy == 0
+            ):
+                changes["session_energy"] = meter.session_energy
             self._update(**changes)
         elif kind == p.START_TRANSACTION_REQ:
             start = p.parse_start_transaction(frame.payload)
@@ -364,7 +421,13 @@ class DuosidaClient:
                 self.host, transaction_id, "start resent" if resent else "started",
                 start.id_tag, start.meter_start_wh,
             )
-            self._update(transaction_id=transaction_id)
+            changes = {"transaction_id": transaction_id}
+            if not resent:
+                self._session_start_energy = self._state.energy_register
+                if self._derived_session_energy:
+                    changes["session_energy"] = 0.0
+                    self._derived_session_energy = False
+            self._update(**changes)
         elif kind == p.STOP_TRANSACTION_REQ:
             stop = p.parse_stop_transaction(frame.payload)
             await self._reply(p.build_ack(p.STOP_TRANSACTION_CONF, self._id(), frame.message_id))
@@ -372,6 +435,7 @@ class DuosidaClient:
                 "Duosida %s: transaction %s stopped (meter %s Wh, reason %s)",
                 self.host, stop.transaction_id, stop.meter_stop_wh, stop.reason,
             )
+            self._session_start_energy = None
             self._update(transaction_id=None)
         elif kind == p.HEARTBEAT_REQ:
             await self._reply(p.build_heartbeat_conf(self._id(), frame.message_id, int(time.time())))
@@ -384,12 +448,16 @@ class DuosidaClient:
                     max_current_setting=config.max_current,
                     direct_work_mode=config.direct_work_mode,
                 )
-        elif kind not in (
-            p.TRIGGER_MESSAGE_CONF,
-            p.CHANGE_CONFIGURATION_CONF,
-            p.REMOTE_START_CONF,
-            p.REMOTE_STOP_CONF,
-        ):
+        elif kind in (p.CHANGE_CONFIGURATION_CONF, p.REMOTE_START_CONF, p.REMOTE_STOP_CONF):
+            if not matched_pending:
+                _LOGGER.debug(
+                    "Duosida %s: unmatched %s (mid=%s, pending=%s)",
+                    self.host,
+                    p.KIND_NAMES.get(kind, str(kind)),
+                    frame.message_id,
+                    list(self._pending),
+                )
+        elif kind != p.TRIGGER_MESSAGE_CONF:
             _LOGGER.debug("Duosida %s: unhandled message %s", self.host, kind)
 
     def _new_transaction_id(self) -> int:
@@ -407,12 +475,18 @@ class DuosidaClient:
         self._message_id = (self._message_id + 1) & 0x0FFFFFFF
         return self._message_id
 
+    def _log_frame(self, direction: str, raw: bytes) -> None:
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug("Duosida %s: %s %s", self.host, direction, p.format_frame_debug(raw))
+
     async def _send(self, build: Callable[[int], bytes]) -> int:
         if not self._ready.is_set() or self._writer is None:
             raise DuosidaConnectionError("wallbox not connected")
         async with self._send_lock:
             message_id = self._next_message_id()
-            self._writer.write(build(message_id))
+            data = build(message_id)
+            self._log_frame("TX", data)
+            self._writer.write(data)
             await self._writer.drain()
             # The wallbox is slow (802.11b); do not burst messages.
             await asyncio.sleep(0.2)
@@ -422,6 +496,7 @@ class DuosidaClient:
         if self._writer is None:
             return
         async with self._send_lock:
+            self._log_frame("TX", data)
             self._writer.write(data)
             await self._writer.drain()
 
@@ -431,8 +506,10 @@ class DuosidaClient:
         future: asyncio.Future[p.Frame] = asyncio.get_running_loop().create_future()
         async with self._send_lock:
             message_id = self._next_message_id()
+            data = build(message_id)
             self._pending[message_id] = future
-            self._writer.write(build(message_id))
+            self._log_frame("TX", data)
+            self._writer.write(data)
             await self._writer.drain()
         try:
             return await asyncio.wait_for(future, COMMAND_TIMEOUT_S)

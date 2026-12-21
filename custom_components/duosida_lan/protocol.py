@@ -53,6 +53,31 @@ TRIGGER_MESSAGE_REQ = 52
 FIELD_CLIENT_ID = 100
 FIELD_MESSAGE_ID = 101
 
+KIND_NAMES = {
+    3: "BootNotificationConf",
+    BOOT_NOTIFICATION_REQ: "BootNotificationReq",
+    CHANGE_CONFIGURATION_CONF: "ChangeConfigurationConf",
+    CHANGE_CONFIGURATION_REQ: "ChangeConfigurationReq",
+    DATA_TRANSFER_CONF: "DataTransferConf",
+    DATA_TRANSFER_REQ: "DataTransferReq",
+    HEARTBEAT_CONF: "HeartbeatConf",
+    HEARTBEAT_REQ: "HeartbeatReq",
+    METER_VALUES_CONF: "MeterValuesConf",
+    METER_VALUES_REQ: "MeterValuesReq",
+    REMOTE_START_CONF: "RemoteStartConf",
+    REMOTE_START_REQ: "RemoteStartReq",
+    REMOTE_STOP_CONF: "RemoteStopConf",
+    REMOTE_STOP_REQ: "RemoteStopReq",
+    START_TRANSACTION_CONF: "StartTransactionConf",
+    START_TRANSACTION_REQ: "StartTransactionReq",
+    STATUS_NOTIFICATION_CONF: "StatusNotificationConf",
+    STATUS_NOTIFICATION_REQ: "StatusNotificationReq",
+    STOP_TRANSACTION_CONF: "StopTransactionConf",
+    STOP_TRANSACTION_REQ: "StopTransactionReq",
+    TRIGGER_MESSAGE_CONF: "TriggerMessageConf",
+    TRIGGER_MESSAGE_REQ: "TriggerMessageReq",
+}
+
 # TriggerMessage requestedMessage values.
 TRIGGER_BOOT = 0
 TRIGGER_METER_VALUES = 4
@@ -398,6 +423,70 @@ def parse_conf_status(payload: bytes) -> str:
 _SECRET_CONFIG_FIELDS = frozenset({7, 9})  # Wi-Fi AP and station passwords
 
 
+def _encode_field(number: int, wire: int, value: object) -> bytes:
+    if wire == 0:
+        return field_varint(number, value)  # type: ignore[arg-type]
+    if wire == 2:
+        return field_bytes(number, value)  # type: ignore[arg-type]
+    if wire in (1, 5):
+        return encode_varint((number << 3) | wire) + value  # type: ignore[operator]
+    raise ProtocolError(f"unsupported wire type {wire}")
+
+
+def sanitize_frame(raw: bytes) -> tuple[bytes, bool]:
+    """Return a copy of raw with Wi-Fi passwords in DataPullAllConfigurationConf redacted."""
+    outer_fields = decode(raw)
+    redacted = False
+    rebuilt_outer = bytearray()
+    for number, wire, value in outer_fields:
+        if number == DATA_TRANSFER_CONF and wire == 2 and isinstance(value, bytes):
+            inner_fields = decode(value)
+            rebuilt_inner = bytearray()
+            inner_changed = False
+            for inum, iwire, ival in inner_fields:
+                if inum == 15 and iwire == 2 and isinstance(ival, bytes):
+                    pulled = bytearray()
+                    for cnum, cwire, cval in decode(ival):
+                        if cnum in _SECRET_CONFIG_FIELDS:
+                            pulled.extend(field_bytes(cnum, b"<redacted>"))
+                            redacted = True
+                            inner_changed = True
+                        else:
+                            pulled.extend(_encode_field(cnum, cwire, cval))
+                    rebuilt_inner.extend(field_bytes(15, bytes(pulled)))
+                else:
+                    rebuilt_inner.extend(_encode_field(inum, iwire, ival))
+            if inner_changed:
+                rebuilt_outer.extend(field_bytes(number, bytes(rebuilt_inner)))
+            else:
+                rebuilt_outer.extend(_encode_field(number, wire, value))
+        else:
+            rebuilt_outer.extend(_encode_field(number, wire, value))
+    return (bytes(rebuilt_outer) if redacted else raw), redacted
+
+
+def format_frame_debug(raw: bytes, *, max_bytes: int = 512) -> str:
+    """Format a frame for debug logs, redacting Wi-Fi configuration passwords."""
+    try:
+        frame = parse_frame(raw)
+    except ProtocolError:
+        hex_str = raw[:max_bytes].hex()
+        suffix = f"...({len(raw)}B)" if len(raw) > max_bytes else ""
+        return f"Unparseable len={len(raw)} hex={hex_str}{suffix}"
+    name = KIND_NAMES.get(frame.kind or -1, f"Unknown({frame.kind})")
+    try:
+        safe, redacted = sanitize_frame(raw)
+    except ProtocolError:
+        if frame.kind == DATA_TRANSFER_CONF:
+            return f"{name}({frame.kind}) mid={frame.message_id} len={len(raw)} <unparseable, redacted>"
+        safe, redacted = raw, False
+    hex_str = safe[:max_bytes].hex()
+    if len(safe) > max_bytes:
+        hex_str += f"...({len(safe)}B)"
+    note = " [secrets redacted]" if redacted else ""
+    return f"{name}({frame.kind}) mid={frame.message_id} len={len(raw)} hex={hex_str}{note}"
+
+
 def parse_data_transfer_conf(payload: bytes) -> Configuration | None:
     """Return the configuration if this DataTransferConf carries one."""
     pulled = first(decode(payload), 15, 2)
@@ -459,8 +548,10 @@ def build_set_direct_work_mode(client_id: str, message_id: int, enabled: bool) -
 
 
 def build_remote_start(client_id: str, message_id: int, id_tag: str = REMOTE_ID_TAG) -> bytes:
-    # idTag as a plain string in field 2: tested live, answered Accepted.
-    payload = field_varint(1, 1) + field_bytes(2, id_tag.encode())
+    # Field 2 is an IdToken submessage {1: idTag}, matching StartTransactionReq
+    # and vendor app captures. Plain text worked on V2.5, but '_' (0x5f) has
+    # invalid wire type 7 and is silently dropped by strict protobuf decoders.
+    payload = field_varint(1, 1) + field_bytes(2, field_bytes(1, id_tag.encode()))
     return _outer(REMOTE_START_REQ, payload, client_id, message_id)
 
 

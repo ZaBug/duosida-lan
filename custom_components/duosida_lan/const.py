@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 DOMAIN: Final = "duosida_lan"
-INTEGRATION_VERSION: Final = "0.3.2"
+INTEGRATION_VERSION: Final = "0.3.3-beta.1"
 MANUFACTURER: Final = "Duosida"
 
 CONF_POLL_INTERVAL: Final = "poll_interval"
